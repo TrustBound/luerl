@@ -265,7 +265,7 @@ do_gsub(S, L, Pat0, R, N, St0) ->
     case pat(binary_to_list(Pat0)) of
 	{ok,{Pat1,_},_} ->
 	    Fs = gsub_match_loop(S, L, Pat1, 1, 1, N),
-	    {Ps,St1} = gsub_repl_loop(Fs, S, 1, L, R, St0),
+	    {Ps,St1} = gsub_repl_loop(Fs, S, 1, L, R, 0, St0),
 	    {[iolist_to_binary(Ps),length(Fs)],St1};
 	{error,E} -> throw({error,E})
     end.
@@ -291,18 +291,22 @@ gsub_match_loop(S0, L, Pat, I0, C, N) ->
 	    gsub_match_loop(S1, L, Pat, I0+1, C, N)
     end.
 
-%% gsub_repl_loop([Cas], String, Index, Length, Reply, State) ->
+%% gsub_repl_loop([Cas], String, Index, Length, Reply, Size, State) ->
 %%     {iolist,State}.
 %%  Build the return string as an iolist processing each match and
-%%  filling in with the original string.
+%%  filling in with the original string. Size is the size of the
+%%  string so far.
 
-gsub_repl_loop([[{_,F,Len}|_]=Cas|Fs], S, I, L, R, St0) ->
+gsub_repl_loop([[{_,F,Len}|_]=Cas|Fs], S, I, L, R, Size0, St0) ->
     %% io:fwrite("grl: ~p\n", [{Cas,S,R}]),
     {Rep,St1} = gsub_repl(Cas, S, R, St0),
     %% io:fwrite("grl->~p\n", [{Rep}]),
-    {Ps,St2} = gsub_repl_loop(Fs, S, F+Len, L, R, St1),
+    Size1 = Size0 + (F-I) + iolist_size(Rep),
+    luerl_lib:check_string_size(Size1, St1),
+    {Ps,St2} = gsub_repl_loop(Fs, S, F+Len, L, R, Size1, St1),
     {[binary_part(S, I-1, F-I),Rep|Ps],St2};
-gsub_repl_loop([], S, I, L, _, St) ->
+gsub_repl_loop([], S, I, L, _, Size, St) ->
+    luerl_lib:check_string_size(Size + (L-I+1), St),
     {[binary_part(S, I-1, L-I+1)],St}.
 
 gsub_repl(Cas, S, #tref{}=T, St0) ->
@@ -442,6 +446,8 @@ rep(_, [A1,A2], St) -> rep(nil, [A1,A2,<<>>], St);
 rep(_, [_,_,_|_]=As, St) ->
     case luerl_lib:conv_list(As, [lua_string,lua_integer,lua_string]) of
         [S,I,Sep] ->
+            Size = I * byte_size(S) + (I-1) * byte_size(Sep),
+            luerl_lib:check_string_size(Size, St),
             Part = [Sep,S],
             if I > 100 ->
                     %% For many repetitions.

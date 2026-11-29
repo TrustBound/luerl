@@ -31,13 +31,18 @@ following fields
 ```
     #{max_time => MaxTime,              % 100 msecs
       max_reductions => MaxReds,        % none
+      max_string_size => MaxSize,       % none
       spawn_opts => SpawnOpts}          % []
 ```
 `MaxReds` limits the number of reductions (default no max) and
 `MaxTime` (default 100 msecs) limits the maximum time to run the
-string. `SpawnOpts` are spawn options to the process running the
-evaluation. The default values are shown as comments. Any other fields
-are ignored.
+string. `MaxSize` limits the size in bytes of a string the Lua code
+can build (default no max); building a longer string with `..`,
+`string.rep`, `string.format`, `string.gsub`, `table.concat` or
+`os.date` generates a Lua error which `pcall` can catch. The limit is
+kept in the returned `LuaState`. `SpawnOpts` are spawn options to the
+process running the evaluation. The default values are shown as
+comments. Any other fields are ignored.
 """).
 
 -export([init/0,init/1,init/2,
@@ -123,6 +128,7 @@ init(St0, [Path|Tail]) ->
 default_flags() ->
     [{max_time, ?MAX_TIME},
      {max_reductions, none},
+     {max_string_size, none},
      {spawn_opts, []}].
 
 %% run(String|Binary) -> {Term,State} | {error,Term}.
@@ -207,9 +213,11 @@ run(S, St, MaxR, Opts, MaxT) ->
     Flags = [{max_time,MaxT},{max_reductions,MaxR},{spawn_opts,Opts}],
     do_run(S, Flags, St).
 
-do_run(S, Flags, St) ->
+do_run(S, Flags, St0) ->
     MaxT = proplists:get_value(max_time, Flags),
     Opts = proplists:get_value(spawn_opts, Flags),
+    MaxS = proplists:get_value(max_string_size, Flags, none),
+    St = max_string_size(MaxS, St0),
     Runner = start(self(), S, Opts, St),
     case proplists:get_value(max_reductions, Flags) of
         none ->
@@ -224,6 +232,14 @@ do_run(S, Flags, St) ->
         _Other ->
             exit(badarg)
     end.
+
+%% max_string_size(MaxSize, State) -> State.
+%%  Set the max string size in the state.
+
+max_string_size(none, St) -> St#luerl{max_string_size=none};
+max_string_size(MaxS, St) when is_integer(MaxS), MaxS >= 0 ->
+    St#luerl{max_string_size=MaxS};
+max_string_size(_, _) -> exit(badarg).
 
 start(Parent, S, Opts, St) ->
     spawn_opt(fun() ->

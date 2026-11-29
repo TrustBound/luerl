@@ -40,18 +40,29 @@ format(F, As, St0) ->
     {Str,St1} = format_loop(luerl_lib:arg_to_list(F), As, St0),
     {[iolist_to_binary(Str)],St1}.
 
-format_loop(Fmt, As, St) -> format_loop(Fmt, As, St, []).
+format_loop(Fmt, As, St) -> format_loop(Fmt, As, St, [], 0).
 
-format_loop([$%|Fmt0], As0, St0, Acc) ->
+format_loop([$%|Fmt0], As0, St0, Acc, Size0) ->
     {Format,Fmt1} = collect(Fmt0),
     {Out,As1,St1} = build(Format, As0, St0),
-    format_loop(Fmt1, As1, St1, [Out|Acc]);
-format_loop([$\\,C|Fmt], As, St, Acc) ->
-    format_loop(Fmt, As, St, [C|Acc]);
-format_loop([C|Fmt], As, St, Acc) ->
-    format_loop(Fmt, As, St, [C|Acc]);
-format_loop([], _, St, Acc) ->                 %Ignore extra arguments
+    Size1 = Size0 + iolist_size(Out),
+    check_size(Size1, St1),
+    format_loop(Fmt1, As1, St1, [Out|Acc], Size1);
+format_loop([$\\,C|Fmt], As, St, Acc, Size) ->
+    format_loop(Fmt, As, St, [C|Acc], Size + 1);
+format_loop([C|Fmt], As, St, Acc, Size) ->
+    format_loop(Fmt, As, St, [C|Acc], Size + 1);
+format_loop([], _, St, Acc, Size) ->           %Ignore extra arguments
+    check_size(Size, St),
     {lists:reverse(Acc),St}.
+
+%% check_size(Size, State) -> ok.
+%%  Throw an error if the string is longer than the max string size.
+
+check_size(Size, #luerl{max_string_size=Max}=St)
+  when is_integer(Max), Size > Max ->
+    throw({error,string_too_long,St});
+check_size(_, _) -> ok.
 
 %% collect(Format) -> {{C,Flags,Field,Precision},Format}.
 %%  Collect a conversion specification.

@@ -35,7 +35,8 @@
                 tag,                            %Unique tag
                 trace_func=none,                %Trace function
                 trace_data,                     %Trace data
-                private=#{}
+                private=#{},
+                max_string_size=none            %Max string size in bytes
                }).
 
 %% Table structure.

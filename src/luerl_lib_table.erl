@@ -69,9 +69,9 @@ do_concat([#tref{}=Tref|As], St) ->
     case luerl_lib:conv_list(concat_args(As),
 			     [lua_string,lua_integer,lua_integer]) of
 	[Sep,I] ->
-	    {[do_concat(Arr, Dict, Sep, I, length_loop(Arr))],St};
+	    {[do_concat(Arr, Dict, Sep, I, length_loop(Arr), St)],St};
 	[Sep,I,J] ->
-	    {[do_concat(Arr, Dict, Sep, I, J)],St};
+	    {[do_concat(Arr, Dict, Sep, I, J, St)],St};
 	_ -> throw({error,{badarg,concat,As},St})
     end;
 do_concat(As, St) -> throw({error,{badarg,concat,As},St}).
@@ -84,11 +84,11 @@ do_concat(As, St) -> throw({error,{badarg,concat,As},St}).
 concat(Tref, Sep, I, St) ->
     #table{a=Arr,d=Dict} = luerl_heap:get_table(Tref, St),
     J = length_loop(Arr),
-    do_concat(Arr, Dict, Sep, I, J).
+    do_concat(Arr, Dict, Sep, I, J, St).
 
 concat(Tref, Sep, I, J, St) ->
     #table{a=Arr,d=Dict} = luerl_heap:get_table(Tref, St),
-    do_concat(Arr, Dict, Sep, I, J).
+    do_concat(Arr, Dict, Sep, I, J, St).
 
 test_concat(As) -> concat_args(As).
 
@@ -100,37 +100,47 @@ concat_args([Sep,I]) -> [Sep,I];
 concat_args([Sep,I,nil|_]) -> [Sep,I];
 concat_args([Sep,I,J|_]) -> [Sep,I,J].
 
-do_concat(Arr, Dict, Sep, I, J) ->
-    Conc = concat_table(Arr, Dict, I, J),
+do_concat(Arr, Dict, Sep, I, J, St) ->
+    Conc = concat_table(Arr, Dict, I, J, St),
+    Size = iolist_size(Conc) + max(length(Conc)-1, 0) * byte_size(Sep),
+    luerl_lib:check_string_size(Size, St),
     concat_join(Conc, Sep).
 
-concat_table(Arr, Dict, I, J) ->
-    concat_tab(Arr, Dict, I, J).
+concat_table(Arr, Dict, I, J, St) ->
+    concat_tab(Arr, Dict, I, J, 0, St).
 
 %% This and unpack_loop are very similar.
 %% First scan over table up to 0 then the array. We have the indexes
 %% and limits as integers and explicitly use '==' to compare with
-%% float values in table.
+%% float values in table. Size is the size of the elements so far,
+%% it is checked for each element so a table with many large
+%% elements stops at once.
 
-concat_tab(_, _, N, J) when N > J -> [];	%Done
-concat_tab(Arr, _, N, J) when N > 0 ->		%Done with table
-    concat_arr(Arr, N, J);
-concat_tab(Arr, Dict, N, J) ->
+concat_tab(_, _, N, J, _, _) when N > J -> [];	%Done
+concat_tab(Arr, _, N, J, Size, St) when N > 0 -> %Done with table
+    concat_arr(Arr, N, J, Size, St);
+concat_tab(Arr, Dict, N, J, Size0, St) ->
     case ttdict:find(N, Dict) of
 	{ok,V} ->
 	    case luerl_lib:arg_to_list(V) of
 		error -> throw({error,{illegal_value,concat,V}});
-		S -> [S|concat_tab(Arr, Dict, N+1, J)]
+		S ->
+		    Size1 = Size0 + length(S),
+		    luerl_lib:check_string_size(Size1, St),
+		    [S|concat_tab(Arr, Dict, N+1, J, Size1, St)]
 	    end;
 	error -> throw({error,{illegal_value,concat,nil}})
     end.
 
-concat_arr(_, N, J) when N > J -> [];
-concat_arr(Arr, N, J) ->
+concat_arr(_, N, J, _, _) when N > J -> [];
+concat_arr(Arr, N, J, Size0, St) ->
     V = array:get(N, Arr),
     case luerl_lib:arg_to_list(V) of
 	error -> throw({error,{illegal_value,concat,V}});
-	S -> [S|concat_arr(Arr, N+1, J)]
+	S ->
+	    Size1 = Size0 + length(S),
+	    luerl_lib:check_string_size(Size1, St),
+	    [S|concat_arr(Arr, N+1, J, Size1, St)]
     end.
 
 concat_join([E], _) -> list_to_binary(E);

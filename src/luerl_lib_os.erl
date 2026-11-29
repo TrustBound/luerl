@@ -235,6 +235,9 @@ date(_, [Fmt, TimeStamp], St) when is_binary(Fmt) and is_number(TimeStamp) ->
     DateTime = timestamp_to_datetime(TimeStamp),
     Formatted = luerl_lib_os_date:format(DateTime, Fmt),
     {Enc, St1} = luerl:encode(Formatted, St),
+    if is_binary(Enc) -> luerl_lib:check_string_size(byte_size(Enc), St1);
+       true -> ok                               %A date table
+    end,
     {[Enc],St1};
 date(_, As, St) ->
     badarg_error(date, As, St).

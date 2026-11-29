@@ -29,6 +29,8 @@
 -export([lua_error/2,badarg_error/3,badarith_error/3,
          format_error/1,format_value/1]).
 
+-export([check_string_size/2]).
+
 -export([boolean_value/1,first_value/1]).
 
 -export([number_to_list/1]).
@@ -61,6 +63,15 @@ lua_error(E, St) -> error({lua_error,E,St}).
 badarg_error(What, Args, St) -> lua_error({badarg,What,Args}, St). 
 
 badarith_error(What, Args, St) -> lua_error({badarith,What,Args}, St).
+
+%% check_string_size(Size, State) -> ok.
+%%  Generate a Lua error if a string of Size bytes is longer than the
+%%  max string size in the state.
+
+check_string_size(Size, #luerl{max_string_size=Max}=St)
+  when is_integer(Max), Size > Max ->
+    lua_error(string_too_long, St);
+check_string_size(_, _) -> ok.
 
 %% format_error(LuaError) -> ErrorString.
 %%  The ErrorString is a UTF-8 encoded binary. The UTF-8 encoded
@@ -101,6 +112,9 @@ format_error({invalid_char_class,C}) ->         %Keep text!
     unicode:characters_to_binary(Msg);
 format_error(invalid_char_set) ->               %Keep text!
     <<"malformed pattern (missing ']')">>;
+%% Strings longer than the max string size.
+format_error(string_too_long) ->                %Keep text!
+    <<"string length overflow">>;
 %% Illegal or undefined ops.
 format_error({illegal_op,Op}) ->
     format_error("illegal op: ~ts", [Op]);

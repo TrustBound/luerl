@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+### Added
+
+- `max_string_size` control flag in luerl_sandbox which limits the size of
+  the strings the Lua code can build
+
 ### Fixed
 
 - local function losing its name in luerl:get_stacktrace/1
