@@ -45,7 +45,7 @@ process running the evaluation. The default values are shown as
 comments. Any other fields are ignored.
 """).
 
--export([init/0,init/1,init/2,
+-export([init/0,init/1,init/2,init_workflow/0,
          run/1,run/2,run/3,run/4,run/5]).
 
 -define(LUERL_GLOBAL, '_G').
@@ -93,6 +93,25 @@ Create a new Luerl state with the standard sandboxing.
 
 init() ->
   init(luerl:init()).
+
+?DOC( """
+Create a fresh workflow state without ambient time, randomness, output
+or module loading. Removed globals are Lua nil. Register only approved
+host functions after initialization. This does not impose resource limits
+or remove effects introduced by the host itself.
+""").
+-spec init_workflow() -> luerlstate().
+
+init_workflow() ->
+    Paths = [[?LUERL_GLOBAL, Key] || Key <- [io, file, os, package, load,
+                                             loadfile, require, dofile,
+                                             loadstring, print]] ++
+            [[?LUERL_GLOBAL, math, random], [?LUERL_GLOBAL, math, randomseed]],
+    luerl:gc(lists:foldl(fun clear_workflow_path/2, luerl:init(), Paths)).
+
+clear_workflow_path(Path, State) ->
+    {ok, Next} = luerl:set_table_keys_dec(Path, nil, State),
+    Next.
 
 %% init([, State|TablePaths[, TablePaths]]) -> State
 
