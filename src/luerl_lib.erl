@@ -58,6 +58,11 @@
 %% badarg_error(What, Args, State) -> no_return().
 %% badarith_error(What, Args, State) -> no_return().
 
+lua_error(string_too_long, St) ->
+    case get({luerl_sandbox,string_action}) of
+        terminate -> exit(string_too_long);
+        _ -> error({lua_error,string_too_long,St})
+    end;
 lua_error(E, St) -> error({lua_error,E,St}).
 
 badarg_error(What, Args, St) -> lua_error({badarg,What,Args}, St). 
