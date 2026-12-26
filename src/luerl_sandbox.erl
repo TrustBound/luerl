@@ -45,7 +45,7 @@ process running the evaluation. The default values are shown as
 comments. Any other fields are ignored.
 """).
 
--export([init/0,init/1,init/2,
+-export([init/0,init/1,init/2,init_workflow/0,
          run/1,run/2,run/3,run/4,run/5]).
 
 -define(LUERL_GLOBAL, '_G').
@@ -93,6 +93,25 @@ Create a new Luerl state with the standard sandboxing.
 
 init() ->
   init(luerl:init()).
+
+?DOC( """
+Create a fresh workflow state without ambient time, randomness, output
+or module loading. Removed globals are Lua nil. Register only approved
+host functions after initialization. This does not impose resource limits
+or remove effects introduced by the host itself.
+""").
+-spec init_workflow() -> luerlstate().
+
+init_workflow() ->
+    Paths = [[?LUERL_GLOBAL, Key] || Key <- [io, file, os, package, load,
+                                             loadfile, require, dofile,
+                                             loadstring, print]] ++
+            [[?LUERL_GLOBAL, math, random], [?LUERL_GLOBAL, math, randomseed]],
+    luerl:gc(lists:foldl(fun clear_workflow_path/2, luerl:init(), Paths)).
+
+clear_workflow_path(Path, State) ->
+    {ok, Next} = luerl:set_table_keys_dec(Path, nil, State),
+    Next.
 
 %% init([, State|TablePaths[, TablePaths]]) -> State
 
@@ -218,16 +237,21 @@ do_run(S, Flags, St0) ->
     Opts = proplists:get_value(spawn_opts, Flags),
     MaxS = proplists:get_value(max_string_size, Flags, none),
     St = max_string_size(MaxS, St0),
-    Runner = start(self(), S, Opts, St),
+    Ref = make_ref(),
+    {Runner,Monitor} = start(self(), Ref, S, Opts, St),
     case proplists:get_value(max_reductions, Flags) of
         none ->
-            receive_response(Runner, MaxT);
+            receive_response(Runner, Monitor, Ref, MaxT);
         MaxR when is_integer(MaxR), MaxR > 0 ->
-            case wait_reductions(Runner, MaxR) of
+            case wait_reductions(Runner, MaxR, deadline(MaxT)) of
                 {killed, R} ->
+                    drain_runner(Runner, Monitor, Ref),
                     {error, {reductions, R}};
+                timeout ->
+                    drain_runner(Runner, Monitor, Ref),
+                    {error, timeout};
                 ok ->
-                    receive_response(Runner, MaxT)
+                    receive_response(Runner, Monitor, Ref, MaxT)
             end;
         _Other ->
             exit(badarg)
@@ -241,18 +265,23 @@ max_string_size(MaxS, St) when is_integer(MaxS), MaxS >= 0 ->
     St#luerl{max_string_size=MaxS};
 max_string_size(_, _) -> exit(badarg).
 
-start(Parent, S, Opts, St) ->
+start(Parent, Ref, S, Opts, St) ->
     spawn_opt(fun() ->
         try
             Reply = luerl:do(S, St),
-            erlang:send(Parent, {self(), Reply})
+            erlang:send(Parent, {Ref, Reply})
         catch
             error:Reason ->
-                erlang:send(Parent, {self(), {error, Reason}})
+                erlang:send(Parent, {Ref, {error, Reason}})
         end
-     end, Opts).
+     end, [monitor|Opts]).
 
-wait_reductions(Runner, MaxR) ->
+%% deadline(MaxTime) -> Deadline.
+%%  The monotonic time in msecs when max_time is up.
+deadline(infinity) -> infinity;
+deadline(MaxT) -> erlang:monotonic_time(millisecond) + MaxT.
+
+wait_reductions(Runner, MaxR, Deadline) ->
     case process_info(Runner, reductions) of
         undefined ->
             %% The process has died.
@@ -261,21 +290,40 @@ wait_reductions(Runner, MaxR) ->
             exit(Runner, kill),
             {killed, R};
         {reductions, _} ->
-	    %% We only check every default MAX_TIME so we don't
-	    %% overload the runner process too much.
-	    receive after ?MAX_TIME -> ok end,
-            wait_reductions(Runner, MaxR)
+            case erlang:monotonic_time(millisecond) >= Deadline of
+                true ->
+                    %% Kill the runner as its time is up.
+                    exit(Runner, kill),
+                    timeout;
+                false ->
+		    %% We only check every default MAX_TIME so we don't
+		    %% overload the runner process too much.
+		    receive after ?MAX_TIME -> ok end,
+                    wait_reductions(Runner, MaxR, Deadline)
+            end
     end.
 
-receive_response(Runner, Timeout) ->
+receive_response(Runner, Monitor, Ref, Timeout) ->
     receive
-        {Runner, Reply} ->
+        {Ref, Reply} ->
             %% The runner has terminated.
+            erlang:demonitor(Monitor, [flush]),
             Reply;
-        {error, Error} -> Error
+        {'DOWN', Monitor, process, Runner, Reason} ->
+            %% The runner has died without a reply.
+            {error, Reason}
     after
         Timeout ->
             %% Kill the runner as its time is up.
             exit(Runner, kill),
+            drain_runner(Runner, Monitor, Ref),
             {error, timeout}
+    end.
+
+%% A reply may already be in flight when the limit wins. The monitored
+%% worker sends it before exiting. Leave all unrelated messages untouched.
+drain_runner(Runner, Monitor, Ref) ->
+    receive
+        {Ref, _} -> drain_runner(Runner, Monitor, Ref);
+        {'DOWN', Monitor, process, Runner, _} -> ok
     end.

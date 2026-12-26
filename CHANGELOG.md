@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `luerl_sandbox:init_workflow/0` for isolated workflow state before host registration.
 - `max_string_size` control flag in luerl_sandbox which limits the size of
   the strings the Lua code can build
 
@@ -27,6 +28,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and renormalised by Erlang itself) and rounds that last digit away by
   hand, including the renormalisation that step can itself still trigger
   (9.5 and 9.96 both correctly become `1e+1`, not `10e+0`).
+- luerl_sandbox ignoring `max_time` when `max_reductions` is set
+- luerl_sandbox reporting a script process which exits, or is killed by a
+  heap limit, as a timeout after `max_time` instead of with its exit reason
+- luerl_sandbox taking any `{error,_}` message in the caller's mailbox as
+  the reply of the script
 
 ## [1.5.1]
 
