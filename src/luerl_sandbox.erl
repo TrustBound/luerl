@@ -31,9 +31,15 @@ following fields
 ```
     #{max_time => MaxTime,              % 100 msecs
       max_reductions => MaxReds,        % none
+      reduction_interval => Interval,   % required with MaxReds
       max_string_size => MaxSize,       % none
       spawn_opts => SpawnOpts}          % []
 ```
+When using a reduction budget, supply `reduction_interval` in whole
+milliseconds from 1 through 4294967295. The interval only controls
+sampling. Replies, exits and the time deadline wake the caller directly.
+Invalid intervals exit with `badarg` before any script starts.
+
 `MaxReds` limits the number of reductions (default no max) and
 `MaxTime` (default 100 msecs) limits the maximum time to run the
 string. `MaxSize` limits the size in bytes of a string the Lua code
@@ -229,7 +235,9 @@ run(S, St, 0, Opts, MaxT) ->
     %% Need to get the old no reductions to the new no reductions.
     run(S, St, none, Opts, MaxT);
 run(S, St, MaxR, Opts, MaxT) ->
-    Flags = [{max_time,MaxT},{max_reductions,MaxR},{spawn_opts,Opts}],
+    %% Preserve the existing cadence of the deprecated positional interface.
+    Flags = [{max_time,MaxT},{max_reductions,MaxR},{spawn_opts,Opts},
+             {reduction_interval,?MAX_TIME}],
     do_run(S, Flags, St).
 
 do_run(S, Flags, St0) ->
@@ -237,25 +245,25 @@ do_run(S, Flags, St0) ->
     Opts = proplists:get_value(spawn_opts, Flags),
     MaxS = proplists:get_value(max_string_size, Flags, none),
     St = max_string_size(MaxS, St0),
+    Budget = reduction_budget(proplists:get_value(max_reductions, Flags),
+                              proplists:get_value(reduction_interval, Flags)),
     Ref = make_ref(),
     {Runner,Monitor} = start(self(), Ref, S, Opts, St),
-    case proplists:get_value(max_reductions, Flags) of
-        none ->
-            receive_response(Runner, Monitor, Ref, MaxT);
-        MaxR when is_integer(MaxR), MaxR > 0 ->
-            case wait_reductions(Runner, MaxR, deadline(MaxT)) of
-                {killed, R} ->
-                    drain_runner(Runner, Monitor, Ref),
-                    {error, {reductions, R}};
-                timeout ->
-                    drain_runner(Runner, Monitor, Ref),
-                    {error, timeout};
-                ok ->
-                    receive_response(Runner, Monitor, Ref, MaxT)
-            end;
-        _Other ->
-            exit(badarg)
+    case Budget of
+        none -> receive_response(Runner, Monitor, Ref, MaxT);
+        {MaxR,Interval} ->
+            wait_reductions(Runner, Monitor, Ref, MaxR, Interval, deadline(MaxT))
     end.
+
+reduction_budget(none, undefined) -> none;
+reduction_budget(MaxR, Interval)
+  when is_integer(Interval), Interval > 0, Interval =< 4294967295 ->
+    case MaxR of
+        none -> none;
+        N when is_integer(N), N > 0 -> {N,Interval};
+        _ -> exit(badarg)
+    end;
+reduction_budget(_, _) -> exit(badarg).
 
 %% max_string_size(MaxSize, State) -> State.
 %%  Set the max string size in the state.
@@ -281,27 +289,43 @@ start(Parent, Ref, S, Opts, St) ->
 deadline(infinity) -> infinity;
 deadline(MaxT) -> erlang:monotonic_time(millisecond) + MaxT.
 
-wait_reductions(Runner, MaxR, Deadline) ->
+%% Sample while the script is alive. Never delay a completed reply until
+%% the next sample or start a new time budget after a sample.
+wait_reductions(Runner, Monitor, Ref, MaxR, Interval, Deadline) ->
     case process_info(Runner, reductions) of
         undefined ->
-            %% The process has died.
-            ok;
+            %% Reply or DOWN was sent before the process disappeared.
+            receive_response(Runner, Monitor, Ref, infinity);
         {reductions, R} when R >= MaxR ->
             exit(Runner, kill),
-            {killed, R};
+            drain_runner(Runner, Monitor, Ref),
+            {error, {reductions, R}};
         {reductions, _} ->
-            case erlang:monotonic_time(millisecond) >= Deadline of
-                true ->
-                    %% Kill the runner as its time is up.
-                    exit(Runner, kill),
-                    timeout;
-                false ->
-		    %% We only check every default MAX_TIME so we don't
-		    %% overload the runner process too much.
-		    receive after ?MAX_TIME -> ok end,
-                    wait_reductions(Runner, MaxR, Deadline)
+            Wait = sample_wait(Deadline, Interval),
+            receive
+                {Ref, Reply} ->
+                    erlang:demonitor(Monitor, [flush]),
+                    Reply;
+                {'DOWN', Monitor, process, Runner, Reason} ->
+                    {error, Reason}
+            after Wait ->
+                case expired(Deadline) of
+                    true ->
+                        exit(Runner, kill),
+                        drain_runner(Runner, Monitor, Ref),
+                        {error, timeout};
+                    false ->
+                        wait_reductions(Runner, Monitor, Ref, MaxR, Interval, Deadline)
+                end
             end
     end.
+
+sample_wait(infinity, Interval) -> Interval;
+sample_wait(Deadline, Interval) ->
+    max(0, min(Interval, Deadline - erlang:monotonic_time(millisecond))).
+
+expired(infinity) -> false;
+expired(Deadline) -> erlang:monotonic_time(millisecond) >= Deadline.
 
 receive_response(Runner, Monitor, Ref, Timeout) ->
     receive
