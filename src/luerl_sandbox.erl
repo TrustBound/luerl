@@ -33,12 +33,21 @@ following fields
       max_reductions => MaxReds,        % none
       reduction_interval => Interval,   % required with MaxReds
       max_string_size => MaxSize,       % none
+      result_decoder => Decoder,        % optional unary function
       spawn_opts => SpawnOpts}          % []
 ```
 When using a reduction budget, supply `reduction_interval` in whole
 milliseconds from 1 through 4294967295. The interval only controls
 sampling. Replies, exits and the time deadline wake the caller directly.
 Invalid intervals exit with `badarg` before any script starts.
+
+A trusted `result_decoder` receives the complete list of decoded Lua
+results inside the monitored worker. The reply is `{decoded,Value}`.
+Syntax, Lua and decoder failures return `{error,syntax_error}`,
+`{error,script_error}` and `{error,invalid_result}` without the interpreter
+state. On a killed exit the decoded path returns `{error,{killed,Pid}}`
+so the host can correlate an independent termination record. Omit the
+decoder for the original result and state.
 
 A trusted host function can use `await_reply/2` to exclude a wait for
 a monitored external job from MaxTime. Dispatch and reply processing
@@ -51,7 +60,9 @@ string. `MaxSize` limits the size in bytes of a string the Lua code
 can build (default no max); building a longer string with `..`,
 `string.rep`, `string.format`, `string.gsub`, `table.concat` or
 `os.date` generates a Lua error which `pcall` can catch. The limit is
-kept in the returned `LuaState`. `SpawnOpts` are spawn options to the
+kept in the returned `LuaState`. Use `{terminate, MaxSize}` instead of
+a number to end the sandbox with `{error,string_too_long}` even under
+Lua's `pcall`. Workflow workers stop when their calling process exits. `SpawnOpts` are spawn options to the
 process running the evaluation. The default values are shown as
 comments. Any other fields are ignored.
 """).
@@ -118,7 +129,8 @@ init_workflow() ->
                                              loadfile, require, dofile,
                                              loadstring, print]] ++
             [[?LUERL_GLOBAL, math, random], [?LUERL_GLOBAL, math, randomseed]],
-    luerl:gc(lists:foldl(fun clear_workflow_path/2, luerl:init(), Paths)).
+    State = luerl:gc(lists:foldl(fun clear_workflow_path/2, luerl:init(), Paths)),
+    State#luerl{private=maps:put({?MODULE,workflow}, true, State#luerl.private)}.
 
 clear_workflow_path(Path, State) ->
     {ok, Next} = luerl:set_table_keys_dec(Path, nil, State),
@@ -249,15 +261,24 @@ do_run(S, Flags, St0) ->
     MaxT = proplists:get_value(max_time, Flags),
     Opts = proplists:get_value(spawn_opts, Flags),
     MaxS = proplists:get_value(max_string_size, Flags, none),
-    St = max_string_size(MaxS, St0),
+    {St,Action} = case MaxS of
+        {terminate,N} when is_integer(N) -> {max_string_size(N, St0),terminate};
+        _ -> {max_string_size(MaxS, St0),lua_error}
+    end,
     Budget = reduction_budget(proplists:get_value(max_reductions, Flags),
                               proplists:get_value(reduction_interval, Flags)),
+    Decoder = proplists:get_value(result_decoder, Flags, none),
+    (Decoder =:= none orelse is_function(Decoder,1)) orelse exit(badarg),
     Ref = make_ref(),
-    {Runner,Monitor} = start(self(), Ref, S, Opts, St),
-    case Budget of
+    {Runner,Monitor} = start(self(), Ref, S, Opts, St, Action, Decoder),
+    Result = case Budget of
         none -> wait_time(Runner, Monitor, Ref, deadline(MaxT));
         {MaxR,Interval} ->
             wait_reductions(Runner, Monitor, Ref, MaxR, Interval, deadline(MaxT))
+    end,
+    case Result of
+        {error,killed} when Decoder =/= none -> {error,{killed,Runner}};
+        _ -> Result
     end.
 
 reduction_budget(none, undefined) -> none;
@@ -278,11 +299,37 @@ max_string_size(MaxS, St) when is_integer(MaxS), MaxS >= 0 ->
     St#luerl{max_string_size=MaxS};
 max_string_size(_, _) -> exit(badarg).
 
-start(Parent, Ref, S, Opts, St) ->
+%% A monitor inside an active interpreter cannot interrupt a blocking
+%% host call. The guard is linked to the worker, never to the caller.
+watch_owner(Parent, Worker) ->
+    Owner = monitor(process, Parent),
+    Job = monitor(process, Worker),
+    receive
+        {'DOWN',Owner,process,Parent,_} -> exit(Worker,kill);
+        {'DOWN',Job,process,Worker,_} -> ok
+    end.
+
+decode_result(Reply, none) -> Reply;
+decode_result({ok,Values,State}, Decoder) ->
+    try {decoded,Decoder(luerl:decode_list(Values,State))}
+    catch _:_ -> {error,invalid_result}
+    end;
+decode_result({error,_,_}, _) -> {error,syntax_error};
+decode_result({lua_error,_,_}, _) -> {error,script_error}.
+
+start(Parent, Ref, S, Opts, St, Action, Decoder) ->
     spawn_opt(fun() ->
+        case maps:get({?MODULE,workflow}, St#luerl.private, false) of
+            true ->
+                Worker = self(),
+                spawn_link(fun() -> watch_owner(Parent,Worker) end),
+                is_process_alive(Parent) orelse exit(owner_down);
+            false -> ok
+        end,
         put({?MODULE,clock}, {Parent,Ref}),
+        put({?MODULE,string_action}, Action),
         try
-            Reply = luerl:do(S, St),
+            Reply = decode_result(luerl:do(S, St), Decoder),
             erlang:send(Parent, {Ref, Reply})
         catch
             error:Reason ->
