@@ -40,6 +40,11 @@ milliseconds from 1 through 4294967295. The interval only controls
 sampling. Replies, exits and the time deadline wake the caller directly.
 Invalid intervals exit with `badarg` before any script starts.
 
+A trusted host function can use `await_reply/2` to exclude a wait for
+a monitored external job from MaxTime. Dispatch and reply processing
+still count. The host owns the external job's deadline and cancellation.
+Ordinary blocking host calls remain timed.
+
 `MaxReds` limits the number of reductions (default no max) and
 `MaxTime` (default 100 msecs) limits the maximum time to run the
 string. `MaxSize` limits the size in bytes of a string the Lua code
@@ -51,7 +56,7 @@ process running the evaluation. The default values are shown as
 comments. Any other fields are ignored.
 """).
 
--export([init/0,init/1,init/2,init_workflow/0,
+-export([init/0,init/1,init/2,init_workflow/0,await_reply/2,
          run/1,run/2,run/3,run/4,run/5]).
 
 -define(LUERL_GLOBAL, '_G').
@@ -250,7 +255,7 @@ do_run(S, Flags, St0) ->
     Ref = make_ref(),
     {Runner,Monitor} = start(self(), Ref, S, Opts, St),
     case Budget of
-        none -> receive_response(Runner, Monitor, Ref, MaxT);
+        none -> wait_time(Runner, Monitor, Ref, deadline(MaxT));
         {MaxR,Interval} ->
             wait_reductions(Runner, Monitor, Ref, MaxR, Interval, deadline(MaxT))
     end.
@@ -275,6 +280,7 @@ max_string_size(_, _) -> exit(badarg).
 
 start(Parent, Ref, S, Opts, St) ->
     spawn_opt(fun() ->
+        put({?MODULE,clock}, {Parent,Ref}),
         try
             Reply = luerl:do(S, St),
             erlang:send(Parent, {Ref, Reply})
@@ -289,35 +295,51 @@ start(Parent, Ref, S, Opts, St) ->
 deadline(infinity) -> infinity;
 deadline(MaxT) -> erlang:monotonic_time(millisecond) + MaxT.
 
-%% Sample while the script is alive. Never delay a completed reply until
-%% the next sample or start a new time budget after a sample.
+%% Only a trusted host can wait for a job. Do not run a callback while
+%% the clock is stopped. A fresh reference must identify each request.
+?DOC("""
+Wait for {Tag, Value} from an external job in a sandbox host function.
+The job must send its reply directly to the runner. Returns {ok, Value}
+or {error, Reason} if the monitored job exits before replying.
+""").
+-spec await_reply(pid(), reference()) -> {ok,term()} | {error,term()}.
+await_reply(Job, Tag) when is_pid(Job), is_reference(Tag), Job =/= self() ->
+    case get({?MODULE,clock}) of
+        {Parent,Ref} ->
+            Owner = monitor(process, Parent),
+            Watch = monitor(process, Job),
+            Parent ! {Ref,pause,erlang:monotonic_time(millisecond)},
+            try
+                receive
+                    {Tag, Value} -> {ok,Value};
+                    {'DOWN',Watch,process,Job,Reason} -> {error,Reason};
+                    {'DOWN',Owner,process,Parent,_} -> exit(owner_down)
+                end
+            after
+                Parent ! {Ref,resume,erlang:monotonic_time(millisecond)},
+                demonitor(Watch,[flush]),
+                demonitor(Owner,[flush])
+            end;
+        undefined -> error(badarg)
+    end.
+
+wait_time(Runner, Monitor, Ref, Deadline) ->
+    Wait = case Deadline of
+               infinity -> infinity;
+               _ -> max(0, Deadline - erlang:monotonic_time(millisecond))
+           end,
+    receive_response(Runner, Monitor, Ref, none, Deadline, Wait).
+
 wait_reductions(Runner, Monitor, Ref, MaxR, Interval, Deadline) ->
     case process_info(Runner, reductions) of
         undefined ->
-            %% Reply or DOWN was sent before the process disappeared.
-            receive_response(Runner, Monitor, Ref, infinity);
+            %% Ordered signals include any final clock events before DOWN.
+            receive_response(Runner, Monitor, Ref, none, Deadline, infinity);
         {reductions, R} when R >= MaxR ->
-            exit(Runner, kill),
-            drain_runner(Runner, Monitor, Ref),
-            {error, {reductions, R}};
+            stop_runner(Runner, Monitor, Ref, {reductions, R});
         {reductions, _} ->
-            Wait = sample_wait(Deadline, Interval),
-            receive
-                {Ref, Reply} ->
-                    erlang:demonitor(Monitor, [flush]),
-                    Reply;
-                {'DOWN', Monitor, process, Runner, Reason} ->
-                    {error, Reason}
-            after Wait ->
-                case expired(Deadline) of
-                    true ->
-                        exit(Runner, kill),
-                        drain_runner(Runner, Monitor, Ref),
-                        {error, timeout};
-                    false ->
-                        wait_reductions(Runner, Monitor, Ref, MaxR, Interval, Deadline)
-                end
-            end
+            receive_response(Runner, Monitor, Ref, {MaxR,Interval}, Deadline,
+                             sample_wait(Deadline, Interval))
     end.
 
 sample_wait(infinity, Interval) -> Interval;
@@ -327,27 +349,48 @@ sample_wait(Deadline, Interval) ->
 expired(infinity) -> false;
 expired(Deadline) -> erlang:monotonic_time(millisecond) >= Deadline.
 
-receive_response(Runner, Monitor, Ref, Timeout) ->
+receive_response(Runner, Monitor, Ref, Budget, Deadline, Wait) ->
     receive
         {Ref, Reply} ->
-            %% The runner has terminated.
             erlang:demonitor(Monitor, [flush]),
             Reply;
         {'DOWN', Monitor, process, Runner, Reason} ->
-            %% The runner has died without a reply.
-            {error, Reason}
-    after
-        Timeout ->
-            %% Kill the runner as its time is up.
-            exit(Runner, kill),
-            drain_runner(Runner, Monitor, Ref),
-            {error, timeout}
+            {error, Reason};
+        {Ref,pause,Start} when Deadline =/= infinity, Start >= Deadline ->
+            stop_runner(Runner, Monitor, Ref, timeout);
+        {Ref,pause,Start} ->
+            receive
+                {Ref,resume,End} ->
+                    Next = case Deadline of
+                               infinity -> infinity;
+                               _ -> Deadline + (End - Start)
+                           end,
+                    continue_run(Runner, Monitor, Ref, Budget, Next);
+                {'DOWN', Monitor, process, Runner, Reason} ->
+                    {error,Reason}
+            end
+    after Wait ->
+        case expired(Deadline) of
+            true -> stop_runner(Runner, Monitor, Ref, timeout);
+            false -> continue_run(Runner, Monitor, Ref, Budget, Deadline)
+        end
     end.
+
+continue_run(Runner, Monitor, Ref, none, Deadline) ->
+    wait_time(Runner, Monitor, Ref, Deadline);
+continue_run(Runner, Monitor, Ref, {MaxR,Interval}, Deadline) ->
+    wait_reductions(Runner, Monitor, Ref, MaxR, Interval, Deadline).
+
+stop_runner(Runner, Monitor, Ref, Reason) ->
+    exit(Runner, kill),
+    drain_runner(Runner, Monitor, Ref),
+    {error, Reason}.
 
 %% A reply may already be in flight when the limit wins. The monitored
 %% worker sends it before exiting. Leave all unrelated messages untouched.
 drain_runner(Runner, Monitor, Ref) ->
     receive
+        {Ref, _, _} -> drain_runner(Runner, Monitor, Ref);
         {Ref, _} -> drain_runner(Runner, Monitor, Ref);
         {'DOWN', Monitor, process, Runner, _} -> ok
     end.
