@@ -237,20 +237,21 @@ do_run(S, Flags, St0) ->
     Opts = proplists:get_value(spawn_opts, Flags),
     MaxS = proplists:get_value(max_string_size, Flags, none),
     St = max_string_size(MaxS, St0),
-    {Runner,Ref} = start(self(), S, Opts, St),
+    Ref = make_ref(),
+    {Runner,Monitor} = start(self(), Ref, S, Opts, St),
     case proplists:get_value(max_reductions, Flags) of
         none ->
-            receive_response(Runner, Ref, MaxT);
+            receive_response(Runner, Monitor, Ref, MaxT);
         MaxR when is_integer(MaxR), MaxR > 0 ->
             case wait_reductions(Runner, MaxR, deadline(MaxT)) of
                 {killed, R} ->
-                    erlang:demonitor(Ref, [flush]),
+                    drain_runner(Runner, Monitor, Ref),
                     {error, {reductions, R}};
                 timeout ->
-                    erlang:demonitor(Ref, [flush]),
+                    drain_runner(Runner, Monitor, Ref),
                     {error, timeout};
                 ok ->
-                    receive_response(Runner, Ref, MaxT)
+                    receive_response(Runner, Monitor, Ref, MaxT)
             end;
         _Other ->
             exit(badarg)
@@ -264,14 +265,14 @@ max_string_size(MaxS, St) when is_integer(MaxS), MaxS >= 0 ->
     St#luerl{max_string_size=MaxS};
 max_string_size(_, _) -> exit(badarg).
 
-start(Parent, S, Opts, St) ->
+start(Parent, Ref, S, Opts, St) ->
     spawn_opt(fun() ->
         try
             Reply = luerl:do(S, St),
-            erlang:send(Parent, {self(), Reply})
+            erlang:send(Parent, {Ref, Reply})
         catch
             error:Reason ->
-                erlang:send(Parent, {self(), {error, Reason}})
+                erlang:send(Parent, {Ref, {error, Reason}})
         end
      end, [monitor|Opts]).
 
@@ -302,20 +303,27 @@ wait_reductions(Runner, MaxR, Deadline) ->
             end
     end.
 
-receive_response(Runner, Ref, Timeout) ->
+receive_response(Runner, Monitor, Ref, Timeout) ->
     receive
-        {Runner, Reply} ->
+        {Ref, Reply} ->
             %% The runner has terminated.
-            erlang:demonitor(Ref, [flush]),
+            erlang:demonitor(Monitor, [flush]),
             Reply;
-        {'DOWN', Ref, process, Runner, Reason} ->
+        {'DOWN', Monitor, process, Runner, Reason} ->
             %% The runner has died without a reply.
-            {error, Reason};
-        {error, Error} -> Error
+            {error, Reason}
     after
         Timeout ->
             %% Kill the runner as its time is up.
             exit(Runner, kill),
-            erlang:demonitor(Ref, [flush]),
+            drain_runner(Runner, Monitor, Ref),
             {error, timeout}
+    end.
+
+%% A reply may already be in flight when the limit wins. The monitored
+%% worker sends it before exiting. Leave all unrelated messages untouched.
+drain_runner(Runner, Monitor, Ref) ->
+    receive
+        {Ref, _} -> drain_runner(Runner, Monitor, Ref);
+        {'DOWN', Monitor, process, Runner, _} -> ok
     end.

@@ -30,7 +30,10 @@ max_time_with_max_reductions_test() ->
     Slow = fun(_, St) -> receive after 2000 -> ok end, {[],St} end,
     {ok,St} = luerl:set_table_keys_dec([<<"slow">>], Slow, luerl_sandbox:init()),
     Flags = #{max_time => 200, max_reductions => 1000000000},
+    self() ! {error,unrelated},
     {Reply,Time} = timed_run(<<"slow()">>, Flags, St),
+    ?assertEqual({messages,[{error,unrelated}]}, process_info(self(), messages)),
+    receive {error,unrelated} -> ok end,
     ?assertEqual({error,timeout}, Reply),
     ?assert(Time < 1000).
 %% A script process which exits is reported at once with its exit
@@ -56,3 +59,12 @@ heap_limit_test() ->
 empty_mailbox_test() ->
     {ok,[1],_} = luerl_sandbox:run(<<"return 1">>, #{}, luerl_sandbox:init()),
     ?assertEqual({messages,[]}, process_info(self(), messages)).
+
+%% Only the reply of the script process is taken from the mailbox, an
+%% unrelated {error,_} message is left there.
+unrelated_message_test() ->
+    self() ! {error,unrelated},
+    Reply = luerl_sandbox:run(<<"return 1">>, #{}, luerl_sandbox:init()),
+    ?assertMatch({ok,[1],_}, Reply),
+    ?assertEqual({messages,[{error,unrelated}]}, process_info(self(), messages)),
+    receive {error,unrelated} -> ok end.

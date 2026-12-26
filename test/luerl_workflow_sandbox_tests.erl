@@ -28,3 +28,13 @@ approved_host_test() ->
     ?assertEqual([7,nil,nil], Values).
 
 echo([Value]) -> [Value].
+
+%% Exercise the combined runner, including the original string-limit fixture.
+workflow_limits_test() ->
+    State = luerl_sandbox:init_workflow(),
+    Flags = #{max_string_size => 1024, max_time => 2000, max_reductions => 1000000000},
+    ?assertMatch({ok,[1024,nil,nil],_},
+                 luerl_sandbox:run(<<"return #string.rep('ab',512),os,print">>, Flags, State)),
+    ?assertMatch({lua_error,string_too_long,_},
+                 luerl_sandbox:run(<<"return string.rep('x',1025)">>, Flags, State)),
+    ?assertEqual({messages,[]}, process_info(self(), messages)).
