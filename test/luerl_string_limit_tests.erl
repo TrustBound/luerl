@@ -119,3 +119,23 @@ no_limit_test_() ->
 bad_flag_test() ->
     ?assertExit(badarg, luerl_sandbox:run(<<"return 1">>, #{max_string_size => -1},
                                           luerl_sandbox:init())).
+
+format_extent_test_() ->
+    [?_assertEqual([1024], limited(<<"return #string.format('a%1023s','x')">>)),
+     ?_assertEqual(?TOO_LONG, limited(<<"return string.format('ab%1023s','x')">>)),
+     ?_assertEqual(?TOO_LONG, limited(<<"return string.format('%1025c',65)">>)),
+     ?_assertEqual(?TOO_LONG, limited(<<"return string.format('x%.1024d',1)">>)),
+     ?_assertEqual(?TOO_LONG, limited(<<"return string.format('x%.1024f',1)">>)),
+     ?_assertEqual([1], limited(<<"return #string.format('%.1025s','x')">>)),
+     ?_assertEqual([1], limited(<<"return #string.format('%.1025g',1)">>)),
+     ?_assertEqual([1025], unlimited(<<"return #string.format('%1025s','x')">>))].
+
+%% With the sandbox heap fixture, constructing the discarded padding
+%% would terminate the worker before it could return the string error.
+format_before_padding_test() ->
+    Heap = #{size => 100000, kill => true, error_logger => false},
+    Flags = #{max_time => 2000, max_string_size => ?MAX,
+              spawn_opts => [{max_heap_size,Heap}]},
+    ?assertMatch({lua_error,string_too_long,_},
+                 luerl_sandbox:run(<<"return string.format('%100000s','x')">>,
+                                   Flags, luerl_sandbox:init_workflow())).

@@ -44,7 +44,7 @@ format_loop(Fmt, As, St) -> format_loop(Fmt, As, St, [], 0).
 
 format_loop([$%|Fmt0], As0, St0, Acc, Size0) ->
     {Format,Fmt1} = collect(Fmt0),
-    {Out,As1,St1} = build(Format, As0, St0),
+    {Out,As1,St1} = build(Format, As0, St0, Size0),
     Size1 = Size0 + iolist_size(Out),
     check_size(Size1, St1),
     format_loop(Fmt1, As1, St1, [Out|Acc], Size1);
@@ -122,85 +122,100 @@ field_value([C|Fmt], F) when ?DIGIT(C) ->
     field_value(Fmt, 10*F + (C - $0));
 field_value(Fmt, F) -> {F,Fmt}.
 
-%% build({Conversion,Flags,FieldWidth,Precision}, Args) -> {Out,Args}.
+%% Field width and integer precision are lower bounds on output.
+%% Check them after argument validation, before building padding. The
+%% final size check still covers signs, prefixes and variable content.
+check_extent(none, _Used, _St) -> ok;
+check_extent(N, Used, St) -> check_size(Used + N, St).
+
+check_number(Width, Precision, Used, St) ->
+    check_extent(Width, Used, St),
+    check_extent(Precision, Used, St).
+
+%% build({Conversion,Flags,FieldWidth,Precision}, Args, State, Used) -> {Out,Args,State}.
 %%  Build a string from the conversion specification.
 %%  Implemented conversions are d,i o,u,x,X e,E f,F g,G c s %.
 %%  No length modifiers, h L l, no conversions n p S C allowed.
 
 %% Integer formats.
-build({$c,Fl,Fw,_P}, [A|As], St) ->
+build({$c,Fl,Fw,_P}, [A|As], St, Used) ->
     N = luerl_lib:arg_to_integer(A),
     C = N band 255,
+    check_extent(Fw, Used, St),
     {adjust_str([C], Fl, Fw),As,St};
-build({Conv,Fl,Fw,P}, [A|As], St0) when Conv =:= $d ; Conv =:= $i ->
-    {S,St1} = format_decimal(Fl, Fw, P, A, St0),
+build({Conv,Fl,Fw,P}, [A|As], St0, Used) when Conv =:= $d ; Conv =:= $i ->
+    {S,St1} = format_decimal(Fl, Fw, P, A, St0, Used),
     {S,As,St1};
-build({$u,Fl,Fw,P}, [A|As], St0) ->
-    {S,St1} = format_unsigned(Fl, Fw, P, A, St0),
+build({$u,Fl,Fw,P}, [A|As], St0, Used) ->
+    {S,St1} = format_unsigned(Fl, Fw, P, A, St0, Used),
     {S,As,St1};
-build({$o,Fl,Fw,P}, [A|As], St0) ->
-    {S,St1} = format_octal(Fl, Fw, P, A, St0),
+build({$o,Fl,Fw,P}, [A|As], St0, Used) ->
+    {S,St1} = format_octal(Fl, Fw, P, A, St0, Used),
     {S,As,St1};
-build({$x,Fl,Fw,P}, [A|As], St0) ->
-    {S,St1} = format_hex(Fl, Fw, P, A, St0),
+build({$x,Fl,Fw,P}, [A|As], St0, Used) ->
+    {S,St1} = format_hex(Fl, Fw, P, A, St0, Used),
     {S,As,St1};
-build({$X,Fl,Fw,P}, [A|As], St0) ->
-    {S,St1} = format_HEX(Fl, Fw, P, A, St0),
+build({$X,Fl,Fw,P}, [A|As], St0, Used) ->
+    {S,St1} = format_HEX(Fl, Fw, P, A, St0, Used),
     {S,As,St1};
 %% Float formats.
-build({C,Fl,Fw,P}, [A|As], St) when C =:= $e ; C =:= $E ;
+build({C,Fl,Fw,P}, [A|As], St, Used) when C =:= $e ; C =:= $E ;
                                      C =:= $f ; C =:= $F ;
                                      C =:= $g ; C =:= $G ->
-    {format_float(C, Fl, Fw, P, A),As,St};
+    {format_float(C, Fl, Fw, P, A, St, Used),As,St};
 %% %p
-build({$q,Fl,Fw,P}, [A|As], St0) ->
+build({$q,Fl,Fw,P}, [A|As], St0, _Used) ->
     {S,St1} = format_q(Fl, Fw, P, A, St0),
     {S,As,St1};
-build({$s,Fl,Fw,P}, [A|As], St0) ->
-    {S,St1} = format_s(Fl, Fw, P, A, St0),
+build({$s,Fl,Fw,P}, [A|As], St0, Used) ->
+    {S,St1} = format_s(Fl, Fw, P, A, St0, Used),
     {S,As,St1};
 % Literal % format.
-build({$%,?FL_NONE,none,none}, As, St) ->       %No flags, field or precision!
+build({$%,?FL_NONE,none,none}, As, St, _Used) ->       %No flags, field or precision!
     {"%",As,St}.
 
-%% format_decimal(Flags, Field, Precision, Argument, State) -> {String,State}.
-%% format_octal(Flags, Field, Precision, Argument, State) -> {String,State}.
-%% format_hex(Flags, Field, Precision, Argument, State) -> {String,State}.
-%% format_HEX(Flags, Field, Precision, Argument, State) -> {String,State}.
-%% format_unsigned(Flags, Field, Precision, Argument, State) -> {String,State}.
+%% format_decimal(Flags, Field, Precision, Argument, State, Used) -> {String,State}.
+%% format_octal(Flags, Field, Precision, Argument, State, Used) -> {String,State}.
+%% format_hex(Flags, Field, Precision, Argument, State, Used) -> {String,State}.
+%% format_HEX(Flags, Field, Precision, Argument, State, Used) -> {String,State}.
+%% format_unsigned(Flags, Field, Precision, Argument, State, Used) -> {String,State}.
 %%  Print integer Number with base Base. This is a bit messy as we are
 %%  following string.format handling. Could actually generate any
 %%  error here as the error will be caught in the string.format
 %%  call. But to be safe.
 
-format_decimal(Fl, _F, _P, A, St) when ?FLAG_SET(Fl, ?FL_H) ->
+format_decimal(Fl, _F, _P, A, St, _Used) when ?FLAG_SET(Fl, ?FL_H) ->
     badarg_error(format, ['d',A], St);          %Could just generate any error
-format_decimal(Fl, F, P, A, St) ->
+format_decimal(Fl, F, P, A, St, Used) ->
     I = luerl_lib:arg_to_integer(A),
     Str = integer_to_list(abs(I), 10),
+    check_number(F, P, Used, St),
     {format_integer(Fl, F, P, I, "", Str),St}.
 
-format_octal(Fl, _F, _P, A, St) when ?FLAG_SET(Fl, ?FL_S) ->
+format_octal(Fl, _F, _P, A, St, _Used) when ?FLAG_SET(Fl, ?FL_S) ->
     badarg_error(format, ['o',A], St);          %Could just generate any error
-format_octal(Fl, F, P, A, St) ->
+format_octal(Fl, F, P, A, St, Used) ->
     I = luerl_lib:arg_to_integer(A),
     Str = integer_to_list(abs(I), 8),
+    check_number(F, P, Used, St),
     {format_integer(Fl, F, P, I, "0", Str),St}.
 
-format_hex(Fl, F, P, A, St) ->
+format_hex(Fl, F, P, A, St, Used) ->
     I = luerl_lib:arg_to_integer(A),
     Str = lists:flatten(io_lib:fwrite("~.16b", [abs(I)])),
+    check_number(F, P, Used, St),
     {format_integer(Fl, F, P, I, "0x", Str),St}.
 
-format_HEX(Fl, F, P, A, St) ->
+format_HEX(Fl, F, P, A, St, Used) ->
     I = luerl_lib:arg_to_integer(A),
     Str = lists:flatten(io_lib:fwrite("~.16B", [abs(I)])),
+    check_number(F, P, Used, St),
     {format_integer(Fl, F, P, I, "0X", Str),St}.
 
-format_unsigned(Fl, _F, _P, A, St) when
+format_unsigned(Fl, _F, _P, A, St, _Used) when
       ?FLAG_SET(Fl, ?FL_H bor ?FL_S bor ?FL_P) ->
     badarg_error(format, ['u',A], St);
-format_unsigned(Fl, F, P, A, St) ->
+format_unsigned(Fl, F, P, A, St, Used) ->
     %% We have to make the number always positive so we are assuming
     %% 124 bit integers which matches Lua 5.3.
     N = luerl_lib:arg_to_integer(A),
@@ -208,6 +223,7 @@ format_unsigned(Fl, F, P, A, St) ->
            true -> N band 16#FFFFFFFFFFFFFFFF
         end,
     Str = integer_to_list(I),
+    check_number(F, P, Used, St),
     {format_integer(Fl, F, P, I, Str),St}.
 
 %% format_integer(Flag, Field, Precision, Number, String) -> String.
@@ -237,7 +253,7 @@ format_integer(Fl, F, P, N, Prefix, Str0) ->
             adjust_str(Str2, Fl, F)
     end.
 
-%% format_float(Conversion, Flags, Field, Precision, Argument) -> String.
+%% format_float(Conversion, Flags, Field, Precision, Argument, State, Used) -> String.
 %%  Print float Argument in e/E, f/F or g/G format as C printf does. We
 %%  do not use io_lib here as it differs from C in ways which are
 %%  visible: no zero precision, exact ties rounded away from zero
@@ -247,8 +263,16 @@ format_integer(Fl, F, P, N, Prefix, Str0) ->
 %%  from the exact value of the double, mantissa * 2^exponent, using
 %%  integer arithmetic and rounding half to even.
 
-format_float(C, Fl, F, P0, A) ->
+format_float(C, Fl, F, P0, A, St, Used) ->
     X = luerl_lib:arg_to_float(A),
+    check_extent(F, Used, St),
+    %% General format may strip trailing zeros, so its precision is
+    %% not a lower bound. String precision similarly trims the input.
+    case C of
+        $g -> ok;
+        $G -> ok;
+        _ -> check_extent(P0, Used, St)
+    end,
     P = float_precision(P0),
     Alt = ?FLAG_SET(Fl, ?FL_H),
     Str0 = case C of
@@ -396,9 +420,9 @@ sign(Fl, _) ->
        true -> ""
     end.
 
-%% format_s(Flags, Field, Precision, Argument, State) -> {String,State}.
+%% format_s(Flags, Field, Precision, Argument, State, Used) -> {String,State}.
 
-format_s(Fl, Fw, P, A, St0) ->
+format_s(Fl, Fw, P, A, St0, Used) ->
     {S0,St1} = luerl_lib:tostring(A, St0),
     %% If any field and there is a 0 in the string then we have an error.
     %% Lua wants this.
@@ -408,6 +432,7 @@ format_s(Fl, Fw, P, A, St0) ->
         false -> false
     end,
     S1 = trim_bin(S0, P),
+    check_extent(Fw, Used, St1),
     S2 = adjust_bin(S1, Fl, Fw),
     {S2,St1}.
 
