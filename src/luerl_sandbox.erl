@@ -237,18 +237,20 @@ do_run(S, Flags, St0) ->
     Opts = proplists:get_value(spawn_opts, Flags),
     MaxS = proplists:get_value(max_string_size, Flags, none),
     St = max_string_size(MaxS, St0),
-    Runner = start(self(), S, Opts, St),
+    {Runner,Ref} = start(self(), S, Opts, St),
     case proplists:get_value(max_reductions, Flags) of
         none ->
-            receive_response(Runner, MaxT);
+            receive_response(Runner, Ref, MaxT);
         MaxR when is_integer(MaxR), MaxR > 0 ->
             case wait_reductions(Runner, MaxR, deadline(MaxT)) of
                 {killed, R} ->
+                    erlang:demonitor(Ref, [flush]),
                     {error, {reductions, R}};
                 timeout ->
+                    erlang:demonitor(Ref, [flush]),
                     {error, timeout};
                 ok ->
-                    receive_response(Runner, MaxT)
+                    receive_response(Runner, Ref, MaxT)
             end;
         _Other ->
             exit(badarg)
@@ -271,7 +273,7 @@ start(Parent, S, Opts, St) ->
             error:Reason ->
                 erlang:send(Parent, {self(), {error, Reason}})
         end
-     end, Opts).
+     end, [monitor|Opts]).
 
 %% deadline(MaxTime) -> Deadline.
 %%  The monotonic time in msecs when max_time is up.
@@ -300,15 +302,20 @@ wait_reductions(Runner, MaxR, Deadline) ->
             end
     end.
 
-receive_response(Runner, Timeout) ->
+receive_response(Runner, Ref, Timeout) ->
     receive
         {Runner, Reply} ->
             %% The runner has terminated.
+            erlang:demonitor(Ref, [flush]),
             Reply;
+        {'DOWN', Ref, process, Runner, Reason} ->
+            %% The runner has died without a reply.
+            {error, Reason};
         {error, Error} -> Error
     after
         Timeout ->
             %% Kill the runner as its time is up.
             exit(Runner, kill),
+            erlang:demonitor(Ref, [flush]),
             {error, timeout}
     end.

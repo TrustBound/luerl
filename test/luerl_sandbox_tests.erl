@@ -33,3 +33,26 @@ max_time_with_max_reductions_test() ->
     {Reply,Time} = timed_run(<<"slow()">>, Flags, St),
     ?assertEqual({error,timeout}, Reply),
     ?assert(Time < 1000).
+%% A script process which exits is reported at once with its exit
+%% reason, not as a timeout when max_time is up.
+exit_reason_test() ->
+    Crash = fun(_, _) -> exit(boom) end,
+    {ok,St} = luerl:set_table_keys_dec([<<"crash">>], Crash, luerl_sandbox:init()),
+    {Reply,Time} = timed_run(<<"crash()">>, #{max_time => 2000}, St),
+    ?assertEqual({error,boom}, Reply),
+    ?assert(Time < 1000).
+
+%% A script process killed by a heap limit in spawn_opts is also
+%% reported at once.
+heap_limit_test() ->
+    Flags = #{max_time => 2000,
+              spawn_opts => [{max_heap_size,#{size => 100000}}]},
+    S = <<"local t = {} for i = 1, 10000000 do t[i] = i end">>,
+    {Reply,Time} = timed_run(S, Flags, luerl_sandbox:init()),
+    ?assertEqual({error,killed}, Reply),
+    ?assert(Time < 1000).
+
+%% No message from the script process is left in the mailbox.
+empty_mailbox_test() ->
+    {ok,[1],_} = luerl_sandbox:run(<<"return 1">>, #{}, luerl_sandbox:init()),
+    ?assertEqual({messages,[]}, process_info(self(), messages)).
