@@ -98,3 +98,46 @@ active_reduction_check_test() ->
                                                  luerl_sandbox:init_workflow()),
     ?assert(Used >= 5000000),
     ?assertEqual({messages,[]}, process_info(self(), messages)).
+
+%% Use the same script and host timings as the slow-host fixture above.
+child_state() ->
+    Child = fun(_, S) ->
+                    Caller = self(),
+                    Tag = make_ref(),
+                    Job = spawn(fun() ->
+                                        receive after 1000 -> Caller ! {Tag,7} end
+                                end),
+                    {ok,Value} = luerl_sandbox:await_reply(Job,Tag),
+                    {[Value],S}
+            end,
+    {ok,St} = luerl:set_table_keys_dec([<<"child">>], Child, luerl_sandbox:init_workflow()),
+    St.
+
+child_wait_test() ->
+    self() ! {make_ref(),pause,unrelated},
+    ?assertMatch({ok,[14],_}, luerl_sandbox:run(<<"return child()+child()">>,
+                                              #{max_time => 200},child_state())),
+    ?assertMatch({messages,[{_,pause,unrelated}]}, process_info(self(),messages)),
+    receive {_,pause,unrelated} -> ok end.
+
+child_wait_sampled_test() ->
+    Flags = #{max_time => 200, max_reductions => 1000000000,
+              reduction_interval => 4294967295},
+    ?assertMatch({ok,[7],_}, luerl_sandbox:run(<<"return child()">>,Flags,child_state())).
+
+child_wait_resumes_test() ->
+    Slow = fun(_, S) -> receive after 2000 -> ok end, {[],S} end,
+    {ok,St} = luerl:set_table_keys_dec([<<"slow">>],Slow,child_state()),
+    ?assertEqual({error,timeout},luerl_sandbox:run(<<"child(); slow()">>,
+                                                  #{max_time => 200},St)).
+
+child_exit_test() ->
+    Crash = fun(_, S) ->
+                    Job = spawn(fun() -> receive go -> exit(boom) end end),
+                    Job ! go,
+                    {error,Reason} = luerl_sandbox:await_reply(Job,make_ref()),
+                    {[Reason =:= boom orelse Reason =:= noproc],S}
+            end,
+    {ok,St} = luerl:set_table_keys_dec([<<"child">>],Crash,luerl_sandbox:init_workflow()),
+    ?assertMatch({ok,[true],_},luerl_sandbox:run(<<"return child()">>,#{max_time => 2000},St)),
+    ?assertEqual({messages,[]},process_info(self(),messages)).
