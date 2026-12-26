@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+### Changed
+
+- The flags interface requires a positive `reduction_interval` in whole
+  milliseconds with a reduction budget. Reject values above 4294967295
+  before spawning a worker. Replies, exits and deadlines interrupt sampling.
+  Deprecated positional calls keep their previous cadence.
+
 ### Added
 
 - `luerl_sandbox:init_workflow/0` for isolated workflow state before host registration.

@@ -29,7 +29,8 @@ timed_run(S, Flags, St) ->
 max_time_with_max_reductions_test() ->
     Slow = fun(_, St) -> receive after 2000 -> ok end, {[],St} end,
     {ok,St} = luerl:set_table_keys_dec([<<"slow">>], Slow, luerl_sandbox:init()),
-    Flags = #{max_time => 200, max_reductions => 1000000000},
+    Flags = #{max_time => 200, max_reductions => 1000000000,
+              reduction_interval => 4294967295},
     self() ! {error,unrelated},
     {Reply,Time} = timed_run(<<"slow()">>, Flags, St),
     ?assertEqual({messages,[{error,unrelated}]}, process_info(self(), messages)),
@@ -68,3 +69,32 @@ unrelated_message_test() ->
     ?assertMatch({ok,[1],_}, Reply),
     ?assertEqual({messages,[{error,unrelated}]}, process_info(self(), messages)),
     receive {error,unrelated} -> ok end.
+
+interval_validation_test() ->
+    State = luerl_sandbox:init_workflow(),
+    Base = #{max_time => 2000, max_reductions => 1000000000},
+    ?assertExit(badarg, luerl_sandbox:run(<<"return 1">>, Base, State)),
+    [?assertExit(badarg, luerl_sandbox:run(<<"return 1">>,
+                 Base#{reduction_interval => I}, State))
+     || I <- [-1,0,0.5,1.0,infinity,4294967296]],
+    [?assertMatch({ok,[1],_}, luerl_sandbox:run(<<"return 1">>,
+                  Base#{reduction_interval => I}, State))
+     || I <- [1,4294967295]].
+
+exit_during_sampling_test() ->
+    Crash = fun(_, _) -> exit(boom) end,
+    {ok,St} = luerl:set_table_keys_dec([<<"crash">>], Crash, luerl_sandbox:init_workflow()),
+    Flags = #{max_time => 2000, max_reductions => 1000000000,
+              reduction_interval => 4294967295},
+    {Reply,Time} = timed_run(<<"crash()">>, Flags, St),
+    ?assertEqual({error,boom}, Reply),
+    ?assert(Time < 1000),
+    ?assertEqual({messages,[]}, process_info(self(), messages)).
+
+%% Reuse the workflow spike's CPU-bound fixture with the minimum interval.
+active_reduction_check_test() ->
+    Flags = #{max_time => 60000, max_reductions => 5000000, reduction_interval => 1},
+    {error,{reductions,Used}} = luerl_sandbox:run(<<"while true do end">>, Flags,
+                                                 luerl_sandbox:init_workflow()),
+    ?assert(Used >= 5000000),
+    ?assertEqual({messages,[]}, process_info(self(), messages)).
